@@ -7,6 +7,15 @@ RUN git init -q . \
     && git remote add origin https://github.com/HeavyHorst/remco.git \
     && git fetch --depth 1 origin ${REMCO_VERSION} \
     && git checkout -q FETCH_HEAD \
+    # remco's go.mod lags behind security fixes; bump the modules trivy flags
+    && go get \
+        github.com/go-jose/go-jose/v4@latest \
+        github.com/klauspost/compress@latest \
+        golang.org/x/crypto@latest \
+        golang.org/x/net@latest \
+        golang.org/x/text@latest \
+        google.golang.org/grpc@latest \
+    && go mod tidy \
     && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
         go build -o /out/remco ./cmd/remco
 
@@ -43,6 +52,8 @@ ENV LDAP_SCHEMAS="core cosine inetorgperson misc nis"
 
 RUN export DEBIAN_FRONTEND=noninteractive \
     && apt-get update \
+    # pick up security updates newer than the debian:13-slim base
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends slapd ldap-utils procps \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
