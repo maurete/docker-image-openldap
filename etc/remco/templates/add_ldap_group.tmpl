@@ -1,0 +1,76 @@
+#!/bin/bash
+assert(){ [[ $? -eq 0 ]] || { [[ -n ${1} ]] && echo ${@} ; exit 1 ; } }
+usage() {
+    cat <<EOF
+usage: docker exec [...] add_ldap_group [-c COMMON_NAME] [-m MEMBER_DN]...
+  Creates a groupOfNames entry ou=Group,<domain>. Repeat -m for each member
+  DN. Unset -c is prompted interactively. With no -m, the group is created
+  with the domain administrator as a placeholder member, since groupOfNames
+  requires at least one.
+EOF
+}
+
+COMMON_NAME=
+MEMBERS=()
+while getopts "c:m:" OPCION
+do
+    case ${OPCION} in
+        "c")
+            COMMON_NAME=${OPTARG}
+            ;;
+        "m")
+            MEMBERS+=("${OPTARG}")
+            ;;
+        *)
+            usage
+            exit 2
+         ;;
+    esac
+done
+
+LDAP_ADMIN_CN="{{ getv("/admin/cn") }}"
+# Read from the container's own environment rather than baking the secret
+# into this generated file, which would otherwise sit in plaintext on disk.
+LDAP_ADMIN_PASSWORD="${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD is not set in the environment}"
+LDAP_DOMAIN="{{ getv("/domain") }}"
+LDAP_DOMAIN_DN="{{ getv("/domain/dn") }}"
+
+DN0="dc=${LDAP_DOMAIN//./,dc=}"
+LDAP_DOMAIN_DN=${LDAP_DOMAIN_DN:=${DN0}}
+
+ADMIN_PWFILE=$(mktemp)
+chmod 600 "${ADMIN_PWFILE}"
+trap 'rm -f "${ADMIN_PWFILE}"' EXIT
+printf '%s' "${LDAP_ADMIN_PASSWORD}" > "${ADMIN_PWFILE}"
+
+[[ -n ${COMMON_NAME} ]] || {
+    echo -n "Enter group CN (e.g. developers) > "
+    read COMMON_NAME
+}
+
+RES_DN=$(ldapsearch -LLL -o ldif-wrap=no -H ldap:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+		    -y "${ADMIN_PWFILE}" -s base \
+		    -b "cn=${COMMON_NAME},ou=Group,${LDAP_DOMAIN_DN}" \
+		    "(objectClass=*)" 2>/dev/null \
+	     | egrep '^dn: ' | sed -e 's/^dn: //g' )
+[[ -z ${RES_DN} ]]
+assert "Group already present. Please choose a different name."
+
+if [[ -z ${MEMBERS[*]} ]]
+then
+    echo "No -m MEMBER_DN given; using cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} as placeholder member"
+    MEMBERS=("cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN}")
+fi
+
+echo "Creating cn=${COMMON_NAME},ou=Group,${LDAP_DOMAIN_DN}"
+ldapadd -H ldap:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+		-y "${ADMIN_PWFILE}" <<-EOF
+	dn: cn=${COMMON_NAME},ou=Group,${LDAP_DOMAIN_DN}
+	objectClass: groupOfNames
+	objectClass: top
+	cn: ${COMMON_NAME}
+	$(printf 'member: %s\n' "${MEMBERS[@]}")
+
+	EOF
+
+assert "Error adding group!"

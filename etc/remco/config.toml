@@ -1,0 +1,2 @@
+log_level   = "info"
+include_dir = "/etc/remco/resource.d/"

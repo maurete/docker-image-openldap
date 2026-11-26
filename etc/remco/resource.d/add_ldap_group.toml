@@ -1,0 +1,15 @@
+name = "add_ldap_group"
+
+[[template]]
+  src  = "/etc/remco/templates/add_ldap_group.tmpl"
+  dst  = "/usr/local/bin/add_ldap_group"
+  mode = "0700"
+
+[backend]
+  [backend.env]
+    prefix = "/ldap"
+    keys = [
+      "/admin/cn",
+      "/domain",
+      "/domain/dn",
+    ]

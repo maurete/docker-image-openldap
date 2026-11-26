@@ -1,0 +1,66 @@
+#!/bin/bash
+# Dump every database (cn=config and each mdb) to /var/backups/ldap/<n>.ldif,
+# the layout ldap_restore expects.
+#
+#   ldap_backup            write the LDIFs to /var/backups/ldap
+#   ldap_backup --stdout   same, then stream them to stdout as a tar archive
+#                          (for k8up's backupcommand, `docker exec ... > x.tar`)
+#
+# Logs go to stderr, so stdout carries only the tar in --stdout mode.
+# Works offline (slapcat): no password needed, safe with slapd running (mdb).
+# A run either replaces all LDIFs or leaves the previous ones untouched.
+set -euo pipefail
+
+BACKUP_DIR=/var/backups/ldap
+
+log(){ echo "${@}" >&2 ; }
+die(){ log "FATAL: ${@}" ; exit 1 ; }
+
+STDOUT=false
+case "${1:-}" in
+    "") ;;
+    --stdout) STDOUT=true ;;
+    *) die "usage: ldap_backup [--stdout]" ;;
+esac
+
+if ${STDOUT} && [[ -t 1 ]]
+then die "refusing to write a tar archive to a terminal; redirect stdout"
+fi
+
+# LDIFs contain password hashes; keep them off-limits to anyone but root.
+umask 077
+mkdir -p "${BACKUP_DIR}"
+chmod 700 "${BACKUP_DIR}"
+
+# One run at a time: a second one would mix files from both.
+exec 9>"${BACKUP_DIR}/.ldap_backup.lock"
+flock -n 9 || die "another ldap_backup is already running"
+
+STAGING=$(mktemp -d "${BACKUP_DIR}/.ldap_backup.XXXXXX")
+trap 'rm -rf "${STAGING}"' EXIT
+
+# Database 0 (cn=config) also tells us which data databases exist.
+slapcat -n 0 -o ldif-wrap=no -l "${STAGING}/0.ldif" \
+    || die "slapcat of cn=config failed"
+[[ -s "${STAGING}/0.ldif" ]] || die "cn=config dump is empty"
+
+DBS=$(sed -n 's/^dn: olcDatabase={\([0-9]\+\)}mdb,cn=config$/\1/p' "${STAGING}/0.ldif" | tr '\n' ' ')
+[[ -n "${DBS// }" ]] || die "no mdb databases found in cn=config"
+
+FILES=(0.ldif)
+for i in ${DBS}
+do
+    slapcat -n "${i}" -l "${STAGING}/${i}.ldif" || die "slapcat of database ${i} failed"
+    [[ -s "${STAGING}/${i}.ldif" ]] || log "WARNING: database ${i} is empty"
+    FILES+=("${i}.ldif")
+done
+
+# Swap in the new set. Stale LDIFs must go: ldap_restore loads every *.ldif.
+rm -f "${BACKUP_DIR}"/*.ldif
+mv "${STAGING}"/*.ldif "${BACKUP_DIR}/"
+
+log "Backed up ${FILES[*]} to ${BACKUP_DIR}."
+
+if ${STDOUT}
+then tar -cf - -C "${BACKUP_DIR}" "${FILES[@]}"
+fi

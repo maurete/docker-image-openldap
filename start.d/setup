@@ -1,0 +1,308 @@
+#!/bin/bash
+set -uo pipefail
+assert(){ [[ $? -eq 0 ]] || { [[ -n ${1} ]] && echo ${@} ; exit 1 ; } }
+
+# Seed empty volumes with the defaults baked into the image.
+# Existing, already-populated volumes are left untouched.
+seed_if_empty() {
+    local target="${1}" seed="${2}"
+    if [[ -z "$(ls -A "${target}" 2>/dev/null)" ]]
+    then
+        echo "Volume ${target} is empty; seeding from image defaults"
+        mkdir -p "${target}"
+        cp -a "${seed}/." "${target}/"
+    fi
+}
+
+seed_if_empty /etc/ldap/schema  /var/lib/openldap-init/schema
+seed_if_empty /etc/ldap/slapd.d /var/lib/openldap-init/slapd.d
+seed_if_empty /var/lib/ldap     /var/lib/openldap-init/ldap
+
+# slapd needs /run/slapd to exist for the ldapi:/// socket; normally
+# created by the systemd unit / init script, neither of which run here.
+mkdir -p /run/slapd
+assert "FATAL: could not create /run/slapd"
+
+chown -R openldap:openldap /var/lib/ldap /run/slapd /etc/ldap/slapd.d
+assert "FATAL: could not set required directory permissions"
+
+slapd -u openldap -g openldap -h ldapi:///
+assert "FATAL: slapd died unexpectedly!"
+
+echo "Waiting for slapd to accept connections on ldapi:///"
+WAIT=0
+until ldapsearch -LLL -QY EXTERNAL -H ldapi:/// -b "" -s base >/dev/null 2>&1
+do
+    WAIT=$((WAIT + 1))
+    if [[ ${WAIT} -gt 100 ]]
+    then
+        echo "FATAL: slapd did not become ready on ldapi:/// within 10s"
+        exit 1
+    fi
+    sleep 0.1
+done
+
+PIDFILE=$(ldapsearch -LLL -o ldif-wrap=no -QY EXTERNAL -H ldapi:/// -b "cn=config" -s base \
+			 olcPidFile | grep olcPidFile | awk '{print $2}')
+echo "slapd running. pidfile = ${PIDFILE}"
+
+[[ -n "${LDAP_DOMAIN}" ]]
+assert "FATAL: Please set LDAP_DOMAIN and retry."
+DN0="dc=${LDAP_DOMAIN//./,dc=}"
+LDAP_DOMAIN_DN=${LDAP_DOMAIN_DN:=${DN0}}
+
+echo "setting up domain = ${LDAP_DOMAIN}, dn = ${LDAP_DOMAIN_DN}"
+
+[[ -n "${LDAP_CONFIG_PASSWORD}" ]]
+assert "FATAL: Please set LDAP_CONFIG_PASSWORD and retry."
+LDAP_CONFIG_PWHASH=$(slappasswd -h "{SSHA}" -s "${LDAP_CONFIG_PASSWORD}")
+
+[[ -n "${LDAP_ADMIN_PASSWORD}" ]]
+assert "FATAL: Please set LDAP_ADMIN_PASSWORD and retry."
+LDAP_ADMIN_PWHASH=$(slappasswd -h "{SSHA}" -s "${LDAP_ADMIN_PASSWORD}")
+
+# Used with ldap*'s -y instead of -w so the admin password never shows up in
+# `ps`/`/proc/*/cmdline` for the lifetime of each command below.
+ADMIN_PWFILE=$(mktemp)
+assert "FATAL: could not create temporary admin password file"
+chmod 600 "${ADMIN_PWFILE}"
+trap 'rm -f "${ADMIN_PWFILE}"' EXIT
+printf '%s' "${LDAP_ADMIN_PASSWORD}" > "${ADMIN_PWFILE}"
+
+# TODO: verify password before updating =======================================
+
+echo "Setting cn=admin,cn=config password"
+ldapmodify -QY EXTERNAL -H ldapi:/// <<EOF
+dn: olcDatabase={0}config,cn=config
+changetype: modify
+replace: olcRootPW
+olcRootPW: ${LDAP_CONFIG_PWHASH}
+
+EOF
+assert "FATAL: error setting cn=admin,cn=config password"
+
+# SCHEMAS ---------------------------------------------------------------------
+eval "declare -A LOADED_SCHEMAS=( $(ldapsearch -QLLL -o ldif-wrap=no -Y EXTERNAL -H ldapi:/// \
+                                     -b "cn=schema,cn=config" -s one cn \
+                          | sed -n 's/^cn:.*[{].*[}]\(.*\)$/[\1]=loaded/p') )"
+echo "Loaded schemas: ${!LOADED_SCHEMAS[@]}"
+
+# load schemas
+# built-in: core, cosine, nis, inetorgperson
+# available: collective, corba, duaconf, dyngroup, java, misc, nis, openldap, pmi, ppolicy
+for schema in ${LDAP_SCHEMAS}
+do
+    [[ -v LOADED_SCHEMAS[$schema] ]] && continue;
+
+    echo "Loading ${schema} schema"
+
+    [[ -f /etc/ldap/schema/${schema}.ldif ]]
+    assert "FATAL: schema file /etc/ldap/schema/${schema}.ldif not found!"
+
+    ldapadd -QY EXTERNAL -H ldapi:/// -f /etc/ldap/schema/${schema}.ldif
+    assert "FATAL: error loading schema ${schema}!"
+done
+# END SCHEMAS -----------------------------------------------------------------
+
+# MEMBEROF MODULE -------------------------------------------------------------
+if ${LDAP_MEMBEROF}
+then
+    echo "Enabling memberof module"
+    ldapmodify -QY EXTERNAL -H ldapi:/// <<-EOF
+	dn: cn=module{0},cn=config
+	changetype: modify
+	add: olcModuleLoad
+	olcModuleLoad: memberof
+
+	EOF
+    RES=$?
+    [[ $RES -eq 0 ]] || [[ $RES -eq 20 ]]
+    assert "FATAL: error loading memberof module (return status ${RES})"
+    unset RES
+fi
+# END MEMBEROF MODULE ---------------------------------------------------------
+
+# DOMAIN SETUP ----------------------------------------------------------------
+if ldapsearch -LLL -o ldif-wrap=no -H ldapi:/// -QY EXTERNAL -s one -b "cn=config" \
+	      "(&(olcSuffix=\"${LDAP_DOMAIN_DN}\")(olcDatabase=mdb))" | \
+	egrep -q '^dn: '
+then
+    echo "Found cn=config entry for ${LDAP_DOMAIN_DN}"
+else
+    echo "No cn=config entry for ${LDAP_DOMAIN_DN}."
+    echo "Creating directory /var/lib/ldap/${LDAP_DOMAIN_DN}"
+    mkdir -p "/var/lib/ldap/${LDAP_DOMAIN_DN}"
+    chown -R openldap:openldap "/var/lib/ldap/${LDAP_DOMAIN_DN}"
+
+    echo "Creating cn=config entry for ${LDAP_DOMAIN_DN}"
+
+    ldapadd -QY EXTERNAL -H ldapi:/// <<-EOF
+	dn: olcDatabase=mdb,cn=config
+	objectClass: olcDatabaseConfig
+	objectClass: olcMdbConfig
+	olcDbMaxSize: 1073741824
+	olcSuffix: ${LDAP_DOMAIN_DN}
+	olcDbDirectory: /var/lib/ldap/${LDAP_DOMAIN_DN}
+	olcRootDN: cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN}
+	olcRootPW: ${LDAP_ADMIN_PWHASH}
+	$(echo -ne "${LDAP_DOMAIN_ACCESS}" | sed -e 's/^/olcAccess: /g')
+	olcDbCheckpoint: 512 30
+	olcLastMod: TRUE
+	$(echo -ne "${LDAP_DOMAIN_INDEX}" | sed -e 's/^/olcDbIndex: /g')
+	$(echo -ne "${LDAP_DOMAIN_LIMITS}" | sed -e 's/^/olcLimits: /g')
+	EOF
+fi
+
+echo "Get cn=config entry for ${LDAP_DOMAIN_DN}"
+CN_CONFIG_DN=$(ldapsearch -LLL -o ldif-wrap=no -H ldapi:/// -QY EXTERNAL -s one -b "cn=config" \
+			  "(&(olcSuffix=${LDAP_DOMAIN_DN})(olcDatabase=mdb))" \
+		   | egrep '^dn: ' | sed -e 's/^dn: //g')
+
+if [[ -n ${CN_CONFIG_DN} ]]
+then echo "Found DN = ${CN_CONFIG_DN}"
+else
+    echo "FATAL: could not find cn=config entry for ${LDAP_DOMAIN_DN}"
+    echo "PLEASE NOTE: only MDB database format is supported (PR welcome :)"
+    exit 1
+fi
+
+# TODO: verify admin password before updating =================================
+
+echo "Setting domain administrator password"
+ldapmodify -QY EXTERNAL -H ldapi:/// <<EOF
+dn: ${CN_CONFIG_DN}
+changetype: modify
+replace: olcRootPW
+olcRootPW: ${LDAP_ADMIN_PWHASH}
+
+EOF
+assert "FATAL: could not set administrator password!"
+# END DOMAIN SETUP ------------------------------------------------------------
+
+# MEMBEROF OVERLAY ------------------------------------------------------------
+if [[ ${LDAP_MEMBEROF} ]]
+then
+    echo "Check if memberOf overlay is enabled"
+    MEMBEROF_DN=$(ldapsearch -LLL -o ldif-wrap=no -H ldapi:/// -QY EXTERNAL -s one -b \
+			     "${CN_CONFIG_DN}" "(olcOverlay=memberOf)" | \
+		      egrep '^dn: ' | sed -e 's/^dn: //g')
+
+    if [[ -n ${MEMBEROF_DN} ]]
+    then echo "memberOf overlay already enabled for ${CN_CONFIG_DN}"
+    else
+	echo "Enabling memberOf overlay"
+	ldapadd -QY EXTERNAL -H ldapi:/// <<-EOF
+	dn: olcOverlay=memberof,${CN_CONFIG_DN}
+	objectClass: olcOverlayConfig
+	objectClass: olcConfig
+	objectClass: olcMemberOf
+	olcMemberOfDangling: ignore
+	olcMemberOfRefInt: FALSE
+	olcMemberOfGroupOC: groupOfNames
+	olcMemberOfMemberAD: member
+	olcMemberOfMemberOfAD: memberOf
+	EOF
+    fi
+fi
+# END MEMBEROF OVERLAY --------------------------------------------------------
+
+# DIT ENTRIES -----------------------------------------------------------------
+echo "Check if ${LDAP_DOMAIN_DN} exists"
+DOM_DN=$(ldapsearch -LLL -o ldif-wrap=no -H ldapi:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+		    -y "${ADMIN_PWFILE}" -s base -b "${LDAP_DOMAIN_DN}" \
+		    "(objectClass=*)" | egrep '^dn: ' | sed -e 's/^dn: //g')
+
+if [[ -n ${DOM_DN} ]]
+then echo "${LDAP_DOMAIN_DN} already present"
+else
+    echo "Creating ${LDAP_DOMAIN_DN}"
+    ldapadd -H ldapi:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+	    -y "${ADMIN_PWFILE}" <<-EOF
+	dn: ${LDAP_DOMAIN_DN}
+	objectClass: dcObject
+	objectClass: organization
+	objectClass: top
+	dc: $(echo -n "${LDAP_DOMAIN_DN#dc=}" | sed 's/,.*$//g')
+	o: ${LDAP_DOMAIN}
+
+	EOF
+fi
+
+# Admin user
+echo "Check if cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} exists"
+ADM_DN=$(ldapsearch -LLL -o ldif-wrap=no -H ldapi:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+		    -y "${ADMIN_PWFILE}" -s base -b \
+		    "cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN}" "(objectClass=*)" \
+	     | egrep '^dn: ' | sed -e 's/^dn: //g')
+
+if [[ -n ${ADM_DN} ]]
+then echo "cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} already present"
+else
+    echo "Creating cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN}"
+    ldapadd -H ldapi:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+	    -y "${ADMIN_PWFILE}" <<-EOF
+	dn: cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN}
+	objectClass: organizationalRole
+	objectClass: simpleSecurityObject
+	cn: ${LDAP_ADMIN_CN}
+	description: LDAP Administrator role for domain ${LDAP_DOMAIN}
+	userPassword: ${LDAP_ADMIN_PWHASH}
+
+	EOF
+fi
+
+# TODO: update admin password =================================================
+
+# create OUs
+for OU in ${LDAP_DOMAIN_OUS}
+do
+    echo "Check if ou=${OU},${LDAP_DOMAIN_DN} exists"
+    OU_DN=$(ldapsearch -LLL -o ldif-wrap=no -H ldapi:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+		       -y "${ADMIN_PWFILE}" -s base \
+		       -b "ou=${OU},${LDAP_DOMAIN_DN}" "(objectClass=*)" \
+		| egrep '^dn: ' | sed -e 's/^dn: //g')
+
+    if [[ -n ${OU_DN} ]]
+    then echo "ou=${OU} already present in ${LDAP_DOMAIN_DN}"
+    else
+	echo "Creating ou=${OU},${LDAP_DOMAIN_DN}"
+	ldapadd -H ldapi:/// -D cn=${LDAP_ADMIN_CN},${LDAP_DOMAIN_DN} \
+		-y "${ADMIN_PWFILE}" <<-EOF
+	dn: ou=${OU},${LDAP_DOMAIN_DN}
+	objectClass: organizationalUnit
+	objectClass: top
+	ou: ${OU}
+
+	EOF
+    fi
+done
+
+# -------------------------------------------
+
+# kill slapd after initial setup
+echo "Killing initial server"
+BOOTSTRAP_PID=$(cat "${PIDFILE}" 2>/dev/null)
+[[ -n ${BOOTSTRAP_PID} ]]
+assert "FATAL: could not read bootstrap slapd pidfile ${PIDFILE}"
+
+kill -INT "${BOOTSTRAP_PID}"
+assert "FATAL: could not signal bootstrap slapd (pid ${BOOTSTRAP_PID}) to shut down"
+
+# Wait for it to actually exit: the real slapd (CMD) starts right after this
+# script returns, and two instances writing the same mdb files would race.
+WAIT=0
+while kill -0 "${BOOTSTRAP_PID}" 2>/dev/null
+do
+    WAIT=$((WAIT + 1))
+    if [[ ${WAIT} -gt 100 ]]
+    then
+        echo "FATAL: bootstrap slapd (pid ${BOOTSTRAP_PID}) did not exit within 10s"
+        exit 1
+    fi
+    sleep 0.1
+done
+echo "Bootstrap slapd exited"
+
+# unset sensitive variables
+unset LDAP_ADMIN_PASSWORD LDAP_CONFIG_PASSWORD LDAP_ADMIN_PWHASH \
+      LDAP_CONFIG_PWHASH LOADED_SCHEMAS PIDFILE BOOTSTRAP_PID

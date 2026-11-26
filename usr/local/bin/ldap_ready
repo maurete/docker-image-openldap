@@ -1,0 +1,10 @@
+#!/bin/bash
+assert(){ [[ $? -eq 0 ]] || { [[ -n ${1} ]] && echo ${@} ; exit 1 ; } }
+
+# Dummy anonymous search against the root DSE over TCP: this succeeds only
+# once slapd has finished starting up and is accepting and answering LDAP
+# requests. CMD does not pass -h, so slapd only listens on ldap:/// (TCP);
+# the ldapi:/// socket used by the setup script only exists for its
+# transient bootstrap instance, which is killed before the real CMD runs.
+ldapsearch -x -H ldap://localhost -b "" -s base -LLL 1.1 >/dev/null
+assert "FATAL: slapd is not answering LDAP requests."
